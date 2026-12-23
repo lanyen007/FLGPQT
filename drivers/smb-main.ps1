@@ -1111,6 +1111,153 @@ function Remove-FlgScanShare {
     }
 }
 
+# ---- desktop shortcut「掃描」 (added 2026-12-23) ----
+$script:FlgScanLnkMark = 'lanyen SMB scan shortcut'
+
+function Get-FlgScanDesktopDirs {
+    $dirs = @()
+    try { $p = [Environment]::GetFolderPath('CommonDesktopDirectory'); if ($p) { $dirs += [pscustomobject]@{ Path = $p; Public = $true } } } catch {}
+    try { $u = [Environment]::GetFolderPath('Desktop'); if ($u) { $dirs += [pscustomobject]@{ Path = $u; Public = $false } } } catch {}
+    return ,$dirs
+}
+
+function Get-FlgScanLnkInfo([string]$Path) {
+    # returns @{ Target; Description } or $null when unreadable
+    $shell = $null; $lnk = $null
+    try {
+        $shell = New-Object -ComObject WScript.Shell
+        $lnk = $shell.CreateShortcut($Path)
+        return @{ Target = [string]$lnk.TargetPath; Description = [string]$lnk.Description }
+    } catch {
+        return $null
+    } finally {
+        foreach ($o in @($lnk, $shell)) { if ($o) { try { [void][Runtime.InteropServices.Marshal]::ReleaseComObject($o) } catch {} } }
+    }
+}
+
+function Test-FlgScanSamePath([string]$A, [string]$B) {
+    if ([string]::IsNullOrWhiteSpace($A) -or [string]::IsNullOrWhiteSpace($B)) { return $false }
+    $na = $A.Trim().Trim('"').Replace('/', '\').TrimEnd('\')
+    $nb = $B.Trim().Trim('"').Replace('/', '\').TrimEnd('\')
+    return [string]::Equals($na, $nb, [StringComparison]::OrdinalIgnoreCase)
+}
+
+function Test-FlgScanLnkOurs($Info, [string]$Folder) {
+    if ($null -eq $Info) { return $false }
+    if ($Info.Description -eq $script:FlgScanLnkMark) { return $true }
+    return (Test-FlgScanSamePath $Info.Target $Folder)
+}
+
+function Get-FlgScanFolderIcon {
+    $root = $env:SystemRoot
+    if ([string]::IsNullOrWhiteSpace($root)) { $root = $env:windir }
+    if ([string]::IsNullOrWhiteSpace($root)) { $root = 'C:\Windows' }
+    return ($root.TrimEnd('\') + '\System32\shell32.dll,3')
+}
+
+function New-FlgScanLnkFile([string]$FinalPath, [string]$Folder) {
+    # WScript.Shell may fail to save a non-ASCII .lnk name on non-Chinese locales:
+    # save under an ASCII temp name in the same folder, then rename.
+    $dir = Split-Path -Parent $FinalPath
+    $tmp = Join-Path $dir ('lanyen-scan-{0}.lnk' -f ([guid]::NewGuid().ToString('N')))
+    $shell = $null; $lnk = $null
+    try {
+        $shell = New-Object -ComObject WScript.Shell
+        $lnk = $shell.CreateShortcut($tmp)
+        $lnk.TargetPath = $Folder
+        $lnk.WorkingDirectory = $Folder
+        $lnk.IconLocation = Get-FlgScanFolderIcon
+        $lnk.Description = $script:FlgScanLnkMark
+        $lnk.WindowStyle = 1
+        $lnk.Save()
+        if (-not (Test-Path -LiteralPath $tmp)) { throw 'shortcut file was not written' }
+    } finally {
+        foreach ($o in @($lnk, $shell)) { if ($o) { try { [void][Runtime.InteropServices.Marshal]::ReleaseComObject($o) } catch {} } }
+    }
+    try {
+        Move-Item -LiteralPath $tmp -Destination $FinalPath -Force -ErrorAction Stop
+    } catch {
+        Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+        throw
+    }
+}
+
+function New-FlgScanDesktopShortcut([string]$Folder) {
+    # Never throws. Returns @{ Ok; Path; NameChanged; Public; Message }
+    $res = @{ Ok = $false; Path = $null; NameChanged = $false; Public = $false; Message = '' }
+    $errors = @()
+    try {
+        $zhName = -join @([char]0x6383, [char]0x63CF)   # 掃描
+        $primaryName = $zhName + '.lnk'
+        $altName = $zhName + ' (SMB).lnk'
+        foreach ($d in (Get-FlgScanDesktopDirs)) {
+            try {
+                $desk = [string]$d.Path
+                if (-not (Test-Path -LiteralPath $desk -PathType Container)) { throw "desktop folder not found: $desk" }
+                $primary = Join-Path $desk $primaryName
+                $alt = Join-Path $desk $altName
+                $useAlt = $false
+                $target = $primary
+                if (Test-Path -LiteralPath $primary -PathType Leaf) {
+                    $info = Get-FlgScanLnkInfo $primary
+                    if (-not (Test-FlgScanLnkOurs $info $Folder)) {
+                        $useAlt = $true
+                        $target = $alt
+                        if (Test-Path -LiteralPath $alt -PathType Leaf) {
+                            $info2 = Get-FlgScanLnkInfo $alt
+                            if (-not (Test-FlgScanLnkOurs $info2 $Folder)) {
+                                throw "existing shortcuts $primaryName and $altName do not point to $Folder; left unchanged"
+                            }
+                        }
+                    }
+                }
+                New-FlgScanLnkFile $target $Folder
+                $res.Ok = $true
+                $res.Path = $target
+                $res.NameChanged = $useAlt
+                $res.Public = [bool]$d.Public
+                return $res
+            } catch {
+                $errors += ('{0}: {1}' -f $d.Path, $_.Exception.Message)
+            }
+        }
+        if ($errors.Count -eq 0) { $errors += 'no desktop folder found' }
+    } catch {
+        $errors += $_.Exception.Message
+    }
+    $res.Message = $errors -join ' | '
+    return $res
+}
+
+function Remove-FlgScanDesktopShortcut([string]$Folder) {
+    # Removes 掃描.lnk / 掃描 (SMB).lnk on the public and current-user desktop only when it points to $Folder.
+    # Deletes only the .lnk file, never the folder or scanned files. Never throws. Returns removed paths.
+    $removed = @()
+    if ([string]::IsNullOrWhiteSpace($Folder)) { return }
+    try {
+        $zhName = -join @([char]0x6383, [char]0x63CF)
+        foreach ($d in (Get-FlgScanDesktopDirs)) {
+            foreach ($n in @(($zhName + '.lnk'), ($zhName + ' (SMB).lnk'))) {
+                try {
+                    $p = Join-Path ([string]$d.Path) $n
+                    if (-not (Test-Path -LiteralPath $p -PathType Leaf)) { continue }
+                    $info = Get-FlgScanLnkInfo $p
+                    if ($null -ne $info -and (Test-FlgScanSamePath $info.Target $Folder)) {
+                        Remove-Item -LiteralPath $p -Force -ErrorAction Stop
+                        $removed += $p
+                        Write-FlgSmbLog ('Desktop shortcut removed: ' + $p)
+                    }
+                } catch {
+                    Write-FlgSmbLog ('Desktop shortcut removal failed: ' + $p + ' : ' + $_.Exception.Message)
+                }
+            }
+        }
+    } catch {
+        Write-FlgSmbLog ('Desktop shortcut removal error: ' + $_.Exception.Message)
+    }
+    foreach ($rp in $removed) { $rp }
+}
+
 # ---- main ----
 Invoke-FlgCounterHit 'smb'
 
@@ -1156,10 +1303,24 @@ if ($choice -eq '2') {
         $ask = (Read-Host '要一併刪除本機使用者 scan 嗎？(Y/N，預設 N)').Trim()
         if ($ask -match '^(?i)y|yes|是$') { $removeUser = $true; $userToRemove = 'scanner' }
     }
+    $removedFolder = $null
+    try { $shBefore = Get-SmbShare -Name $sn -ErrorAction SilentlyContinue; if ($shBefore) { $removedFolder = [string]$shBefore.Path } } catch {}
+    $shareRemoved = $false
     try {
         Remove-FlgScanShare -ShareName $sn -UserName $userToRemove -RemoveUser:$removeUser
+        $shareRemoved = [bool]$removedFolder
     } catch {
         Write-ErrMsg ('移除失敗：' + $_.Exception.Message)
+    }
+    if ($shareRemoved) {
+        try {
+            foreach ($rp in @(Remove-FlgScanDesktopShortcut -Folder $removedFolder)) {
+                Write-Ok ((Get-FlgT '已移除桌面捷徑：{0}' 'Removed desktop shortcut: {0}') -f $rp)
+            }
+        } catch {
+            Write-WarnMsg ((Get-FlgT '移除桌面捷徑失敗：' 'Could not remove desktop shortcut: ') + $_.Exception.Message)
+            Write-FlgSmbLog ('Desktop shortcut removal error: ' + $_.Exception.Message)
+        }
     }
     return
 }
@@ -1214,6 +1375,23 @@ try {
     Write-ErrMsg ('建立失敗：' + $_.Exception.Message)
     if ($_.ScriptStackTrace) { Write-Host $_.ScriptStackTrace -ForegroundColor DarkGray }
     return
+}
+
+# desktop shortcut「掃描」 to the scan folder; failure must not affect the share setup
+try {
+    $sc = New-FlgScanDesktopShortcut -Folder ([string]$result.Folder)
+    if ($sc.Ok) {
+        Write-Ok ((Get-FlgT '已建立桌面捷徑「{0}」→ {1}' 'Desktop shortcut "{0}" created → {1}') -f ((([string]$sc.Path) -split '[\\/]')[-1] -replace '(?i)\.lnk$', ''), $result.Folder)
+        if (-not $sc.Public) { Write-WarnMsg (Get-FlgT '（公用桌面無法寫入，改放在目前使用者的桌面）' '(Public desktop was not writable; placed on the current user desktop)') }
+        if ($sc.NameChanged) { Write-WarnMsg (Get-FlgT '原本的「掃描」捷徑指向其他位置，未覆蓋，改用「掃描 (SMB)」。' 'An existing "掃描" shortcut points elsewhere; it was kept and "掃描 (SMB)" was used instead.') }
+        Write-FlgSmbLog ('Desktop shortcut created: ' + $sc.Path + ' -> ' + $result.Folder)
+    } else {
+        Write-WarnMsg ((Get-FlgT '桌面捷徑「掃描」建立失敗（不影響共用設定）：' 'Could not create desktop shortcut "掃描" (share setup is not affected): ') + $sc.Message)
+        Write-FlgSmbLog ('Desktop shortcut failed: ' + $sc.Message)
+    }
+} catch {
+    Write-WarnMsg ((Get-FlgT '桌面捷徑「掃描」建立失敗（不影響共用設定）：' 'Could not create desktop shortcut "掃描" (share setup is not affected): ') + $_.Exception.Message)
+    Write-FlgSmbLog ('Desktop shortcut failed: ' + $_.Exception.Message)
 }
 
 $ips = Get-LocalIPv4List
