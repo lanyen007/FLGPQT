@@ -6,7 +6,15 @@
 $ErrorActionPreference = 'Stop'
 $script:FlgSmbLog = Join-Path ([IO.Path]::GetTempPath()) 'lanyen_smb.log'
 trap { Write-FlgSmbLog ('FATAL: ' + ($_ | Out-String) + $_.ScriptStackTrace); Write-Host ('錯誤 / Error: ' + $_.Exception.Message) -ForegroundColor Red; Write-Host ('Log: ' + $script:FlgSmbLog) -ForegroundColor Yellow; try { [void](Read-Host 'Press Enter / 按 Enter 結束') } catch {}; break }
-function Write-FlgSmbLog([string]$Message) { try { Add-Content -LiteralPath $script:FlgSmbLog -Value ('{0:yyyy-MM-dd HH:mm:ss} {1}' -f (Get-Date), $Message) -Encoding UTF8 } catch {} }
+function Write-FlgSmbLog([string]$Message) {
+    try {
+        $safe = [string]$Message
+        $safe = $safe -replace 'scanner1234', '********'
+        $safe = $safe -replace '(?i)((?:password|passwd|pwd)\s*[=:]\s*)\S+', '$1********'
+        $safe = $safe -replace '(?i)(<ct:Password[^>]*>)[^<]*', '$1********'
+        Add-Content -LiteralPath $script:FlgSmbLog -Value ('{0:yyyy-MM-dd HH:mm:ss} {1}' -f (Get-Date), $safe) -Encoding UTF8
+    } catch {}
+}
 # Old RICOH (e.g. MP C6004ex) may only speak TLS 1.0/1.1, and copiers redirect SOAP to HTTPS with a self-signed cert.
 try { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 -bor [Net.SecurityProtocolType]::Tls11 -bor [Net.SecurityProtocolType]::Tls } catch {}
 # 192.168.x.x 會把 SOAP 從 HTTP 轉到 HTTPS，憑證是自簽的。只接受區網位址。
@@ -285,6 +293,46 @@ function Find-FlgCopiers {
     return @($found | Sort-Object { [version]$_.Ip })
 }
 
+function Test-FlgFujiCwisUrl {
+    param([string]$Url, [int]$TimeoutMs = 4000)
+    $req = $null
+    $resp = $null
+    try {
+        $req = [Net.HttpWebRequest]::Create($Url)
+        $req.Method = 'GET'
+        $req.Timeout = $TimeoutMs
+        $req.ReadWriteTimeout = $TimeoutMs
+        $req.AllowAutoRedirect = $true
+        $req.KeepAlive = $false
+        $resp = [Net.HttpWebResponse]$req.GetResponse()
+        return [int]$resp.StatusCode
+    } catch {
+        try { return [int]$_.Exception.Response.StatusCode } catch { return 0 }
+    } finally {
+        if ($resp) { try { $resp.Close() } catch {} }
+    }
+}
+
+function Test-FlgFujiNewGen {
+    # New-generation FUJIFILM / Fuji Xerox CWIS (ApeosPort C5570 and similar):
+    # /addressbook/index.html returns 200, or /ssm/Management/Anonymous/StatusConfig exists.
+    # Model strings such as Apeos / C5570 are only a hint; old DocuCentre units keep the previous flow when the probe fails.
+    param([string]$CopierIp, [string]$Model)
+    if ([string]::IsNullOrWhiteSpace($CopierIp)) { return $false }
+    $addr = Test-FlgFujiCwisUrl -Url ("http://{0}/addressbook/index.html" -f $CopierIp)
+    if ($addr -eq 200) {
+        Write-FlgSmbLog ("FUJI CWIS probe addressbook=200 ip=$CopierIp model=$Model")
+        return $true
+    }
+    $st = Test-FlgFujiCwisUrl -Url ("http://{0}/ssm/Management/Anonymous/StatusConfig" -f $CopierIp)
+    if ($st -gt 0 -and $st -ne 404) {
+        Write-FlgSmbLog ("FUJI CWIS probe StatusConfig=$st ip=$CopierIp model=$Model")
+        return $true
+    }
+    Write-FlgSmbLog ("FUJI CWIS probe miss ip=$CopierIp model=$Model addressbook=$addr StatusConfig=$st")
+    return $false
+}
+
 function Add-FlgFujiSmbContact {
     # Based on a recorded CWIS session (ApeosPort C5570): SOAP AddContact to /ssm/Management/Anonymous/Contact
     param([string]$CopierIp, [string]$DisplayName, [string]$Server, [string]$Share, [string]$User, [string]$Pass, [pscredential]$Credential)
@@ -297,18 +345,60 @@ function Add-FlgFujiSmbContact {
         '<ct:Destination><ct:Type>Server</ct:Type><ct:Favorite>false</ct:Favorite><ct:Server><ct:Type>SMB</ct:Type><ct:Address xml:space="preserve">' + (X $Server) + '</ct:Address><ct:Port>0</ct:Port>' +
         '<ct:UserName xml:space="preserve">' + (X $User) + '</ct:UserName><ct:Password xml:space="preserve">' + (X $Pass) + '</ct:Password><ct:Volume xml:space="preserve">' + (X $Share) + '</ct:Volume><ct:Path xml:space="preserve"></ct:Path></ct:Server></ct:Destination></ct:Contact></ct:Contacts>' +
         '<ct:Responds><cmn:Respond xmlns:cmn="http://www.fujixerox.co.jp/2012/07/ssm/management/common">#DESCENDANT</cmn:Respond></ct:Responds></ct:AddContact></soap:Body></soap:Envelope>'
-    $headers = @{ 'soapAction' = '"' + $action + '"'; 'X-Requested-With' = 'XMLHttpRequest'; 'Referer' = "http://$CopierIp/addressbook/index.html" }
-    $args2 = @{ Uri = "http://$CopierIp/ssm/Management/Anonymous/Contact"; Method = 'Post'; Body = [Text.Encoding]::UTF8.GetBytes($body); ContentType = 'text/xml; charset=UTF-8'; Headers = $headers; UseBasicParsing = $true; TimeoutSec = 15 }
-    if ($Credential) { $args2.Credential = $Credential }
+    # HttpWebRequest so Origin can be set (restricted in Invoke-WebRequest -Headers on Windows PowerShell 5.1).
+    $wui = [string](Get-Random -Minimum 1 -Maximum 2147483647)
+    $url = "http://$CopierIp/ssm/Management/Anonymous/Contact"
+    $req = [Net.HttpWebRequest]::Create($url)
+    $req.Method = 'POST'
+    $req.ContentType = 'text/xml; charset=UTF-8'
+    $req.Timeout = 15000
+    $req.ReadWriteTimeout = 15000
+    $req.AllowAutoRedirect = $true
+    $req.KeepAlive = $false
+    $req.Referer = "http://$CopierIp/addressbook/index.html"
+    $req.Headers.Add('soapAction', '"' + $action + '"')
+    $req.Headers.Add('X-Requested-With', 'XMLHttpRequest')
+    $req.Headers.Add('X-Wui-Exclusive', $wui)
+    try { $req.Headers['Origin'] = "http://$CopierIp" } catch {
+        try {
+            $add = [Net.WebHeaderCollection].GetMethod('AddWithoutValidate', [Reflection.BindingFlags]'Instance,NonPublic')
+            if ($add) { [void]$add.Invoke($req.Headers, @('Origin', "http://$CopierIp")) }
+        } catch {}
+    }
+    if ($Credential) {
+        try { $req.Credentials = $Credential.GetNetworkCredential() } catch { $req.Credentials = $Credential }
+        $req.PreAuthenticate = $true
+    }
+    $bytes = [Text.Encoding]::UTF8.GetBytes($body)
+    $req.ContentLength = $bytes.Length
     try {
-        $r = Invoke-WebRequest @args2
-        $txt = $(if ($r.Content -is [byte[]]) { [Text.Encoding]::UTF8.GetString($r.Content) } else { [string]$r.Content })
+        $st = $req.GetRequestStream()
+        try { $st.Write($bytes, 0, $bytes.Length) } finally { $st.Close() }
+        $resp = [Net.HttpWebResponse]$req.GetResponse()
+        try {
+            $sr = New-Object IO.StreamReader($resp.GetResponseStream(), [Text.Encoding]::UTF8)
+            $txt = $sr.ReadToEnd()
+            $sr.Close()
+        } finally { $resp.Close() }
         if ($txt -match 'AddContactResponse' -and $txt -match '<Identifier') { return [pscustomobject]@{ Ok = $true; Message = '' } }
         $fault = [regex]::Match($txt, '<faultstring[^>]*>([^<]*)').Groups[1].Value
         return [pscustomobject]@{ Ok = $false; Message = $(if ($fault) { $fault } else { $txt.Substring(0, [Math]::Min(200, $txt.Length)) }) }
     } catch {
-        $code = $null; try { $code = [int]$_.Exception.Response.StatusCode } catch {}
-        return [pscustomobject]@{ Ok = $false; Code = $code; Message = $_.Exception.Message }
+        $code = $null
+        $txt = ''
+        try { $code = [int]$_.Exception.Response.StatusCode } catch {}
+        try {
+            $er = $_.Exception.Response
+            if ($er) {
+                $sr = New-Object IO.StreamReader($er.GetResponseStream(), [Text.Encoding]::UTF8)
+                $txt = $sr.ReadToEnd()
+                $sr.Close()
+            }
+        } catch {}
+        if ($txt -match 'AddContactResponse' -and $txt -match '<Identifier') { return [pscustomobject]@{ Ok = $true; Message = '' } }
+        $fault = [regex]::Match([string]$txt, '<faultstring[^>]*>([^<]*)').Groups[1].Value
+        $msg = $(if ($fault) { $fault } elseif ($txt) { $txt.Substring(0, [Math]::Min(200, $txt.Length)) } else { $_.Exception.Message })
+        return [pscustomobject]@{ Ok = $false; Code = $code; Message = $msg }
     }
 }
 
@@ -1345,25 +1435,81 @@ if ($altFolder -and $folderIn -match '^(?i)c$') { $folder = $altFolder }
 elseif ($folderIn) { $folder = $folderIn }
 $folder = [IO.Path]::GetFullPath($folder)
 
+# Detect the copier before creating the share so new-generation FUJI can apply the fixed scan account.
+$ips = Get-LocalIPv4List
+$pc = $env:COMPUTERNAME
+$copiers = @()
+try { $copiers = @(Find-FlgCopiers) } catch { Write-WarnMsg ((Get-FlgT '掃描影印機失敗：' 'Copier scan failed: ') + $_.Exception.Message) }
+$copier = $null
+if ($copiers.Count -eq 1) { $copier = $copiers[0] }
+elseif ($copiers.Count -gt 1) {
+    Write-Host ''
+    Write-Host (Get-FlgT '找到多台影印機：' 'Multiple copiers found:') -ForegroundColor White
+    for ($i = 0; $i -lt $copiers.Count; $i++) { Write-Host ('  [{0}] {1}  {2}' -f ($i + 1), $copiers[$i].Ip, $copiers[$i].Model) }
+    $pick = (Read-Host (Get-FlgT '選擇要設定的機器編號（Enter=1）' 'Pick the copier number (Enter=1)')).Trim()
+    $pn = 1; if (-not [int]::TryParse($pick, [ref]$pn) -or $pn -lt 1 -or $pn -gt $copiers.Count) { $pn = 1 }
+    $copier = $copiers[$pn - 1]
+}
+if ($copier) {
+    Write-Host ((Get-FlgT '  抓到機器名稱：' '  Copier model: ') + $copier.Model) -ForegroundColor Green
+    Write-Host ((Get-FlgT '  抓到機器 IP：  ' '  Copier IP:    ') + $copier.Ip) -ForegroundColor Green
+}
+
+$isFuji = ($copier -and ([string]$copier.Model -match '(?i)FUJI\s*XEROX|FUJIFILM|Apeos|DocuCentre'))
+$isRicoh = ($copier -and -not $isFuji -and ([string]$copier.Model -match '(?i)RICOH'))
+$isSharp = ($copier -and -not $isFuji -and -not $isRicoh -and ([string]$copier.Model -match '(?i)SHARP|\bMX-[A-Z0-9]'))
+$isFujiNew = $false
+if (-not ($isFuji -or $isRicoh -or $isSharp)) {
+    # 沒偵測到支援的廠牌：讓使用者手動選廠牌 + IP（自動偵測到 RICOH／FUJI／SHARP 時不會出現）
+    Write-Host ''
+    Write-Host (Get-FlgT '選擇影印機廠牌，自動登錄到通訊錄：' 'Pick the copier brand to add the address book entry:') -ForegroundColor White
+    Write-Host '  [1] RICOH'
+    Write-Host '  [2] SHARP'
+    Write-Host '  [3] FUJIFILM／富士全錄'
+    Write-Host ('  [Enter] ' + (Get-FlgT '略過' 'Skip'))
+    $bp = (Read-Host (Get-FlgT '請輸入編號' 'Enter number')).Trim()
+    if ($bp -in '1', '2', '3') {
+        $defIp = $(if ($copier) { [string]$copier.Ip } else { '' })
+        $mip = (Read-Host ((Get-FlgT '影印機 IP（Enter = {0}）' 'Copier IP (Enter = {0})') -f $defIp)).Trim()
+        if (-not $mip) { $mip = $defIp }
+        if ($mip) {
+            $brandName = @{ '1' = 'RICOH'; '2' = 'SHARP'; '3' = 'FUJIFILM' }[$bp]
+            $copier = [pscustomobject]@{ Ip = $mip; Model = ($brandName + (Get-FlgT '（手動選擇）' ' (manual)')) }
+            $isRicoh = ($bp -eq '1'); $isSharp = ($bp -eq '2'); $isFuji = ($bp -eq '3')
+            Write-FlgSmbLog ("manual brand=$brandName ip=$mip")
+        }
+    }
+}
+if ($isFuji -and $copier -and $copier.Ip) {
+    $isFujiNew = [bool](Test-FlgFujiNewGen -CopierIp ([string]$copier.Ip) -Model ([string]$copier.Model))
+}
+
 $shareName = 'scan'
-$snIn = (Read-Host '共用名稱（預設 scan）').Trim()
-if ($snIn -eq '0') { Write-Info ('已' + (Get-FlgExitLabel) + '。'); return }
-if ($snIn) { $shareName = $snIn }
-
 $useCurrent = $false
-$who = (Read-Host '授權帳號：1=新建本機使用者 scan（建議）  2=使用目前登入的 Windows 帳號').Trim()
-if ($who -eq '0') { Write-Info ('已' + (Get-FlgExitLabel) + '。'); return }
-if ($who -eq '2') { $useCurrent = $true }
-
 $userName = 'scanner'
 $password = 'scanner1234'
-if (-not $useCurrent) {
-    $uIn = (Read-Host '本機使用者名稱（預設 scan）').Trim()
-    if ($uIn -eq '0') { Write-Info ('已' + (Get-FlgExitLabel) + '。'); return }
-    if ($uIn) { $userName = $uIn }
-    $pIn = Read-Host ("密碼（Enter=使用隨機「{0}」）" -f $password)
-    if ($pIn -eq '0') { Write-Info ('已' + (Get-FlgExitLabel) + '。'); return }
-    if (-not [string]::IsNullOrWhiteSpace($pIn)) { $password = $pIn }
+if ($isFujiNew) {
+    $noteModel = $(if ([string]$copier.Model -match '(?i)C5570') { 'ApeosPort C5570' } elseif ([string]$copier.Model -match '(?i)Apeos') { [string]$copier.Model } else { 'FUJIFILM 新版本' })
+    Write-Host ''
+    Write-Host ((Get-FlgT '偵測到 {0}，套用固定設定：共用 scan、使用者 scanner' 'Detected {0}; applying fixed settings: share scan, user scanner') -f $noteModel) -ForegroundColor Cyan
+    Write-FlgSmbLog ("FUJI new-gen fixed settings ip=$($copier.Ip) model=$($copier.Model) share=scan user=scanner")
+} else {
+    $snIn = (Read-Host '共用名稱（預設 scan）').Trim()
+    if ($snIn -eq '0') { Write-Info ('已' + (Get-FlgExitLabel) + '。'); return }
+    if ($snIn) { $shareName = $snIn }
+
+    $who = (Read-Host '授權帳號：1=新建本機使用者 scan（建議）  2=使用目前登入的 Windows 帳號').Trim()
+    if ($who -eq '0') { Write-Info ('已' + (Get-FlgExitLabel) + '。'); return }
+    if ($who -eq '2') { $useCurrent = $true }
+
+    if (-not $useCurrent) {
+        $uIn = (Read-Host '本機使用者名稱（預設 scan）').Trim()
+        if ($uIn -eq '0') { Write-Info ('已' + (Get-FlgExitLabel) + '。'); return }
+        if ($uIn) { $userName = $uIn }
+        $pIn = Read-Host ("密碼（Enter=使用隨機「{0}」）" -f $password)
+        if ($pIn -eq '0') { Write-Info ('已' + (Get-FlgExitLabel) + '。'); return }
+        if (-not [string]::IsNullOrWhiteSpace($pIn)) { $password = $pIn }
+    }
 }
 
 try {
@@ -1394,21 +1540,6 @@ try {
     Write-FlgSmbLog ('Desktop shortcut failed: ' + $_.Exception.Message)
 }
 
-$ips = Get-LocalIPv4List
-$pc = $env:COMPUTERNAME
-
-$copiers = @()
-try { $copiers = @(Find-FlgCopiers) } catch { Write-WarnMsg ((Get-FlgT '掃描影印機失敗：' 'Copier scan failed: ') + $_.Exception.Message) }
-$copier = $null
-if ($copiers.Count -eq 1) { $copier = $copiers[0] }
-elseif ($copiers.Count -gt 1) {
-    Write-Host ''
-    Write-Host (Get-FlgT '找到多台影印機：' 'Multiple copiers found:') -ForegroundColor White
-    for ($i = 0; $i -lt $copiers.Count; $i++) { Write-Host ('  [{0}] {1}  {2}' -f ($i + 1), $copiers[$i].Ip, $copiers[$i].Model) }
-    $pick = (Read-Host (Get-FlgT '選擇要設定的機器編號（Enter=1）' 'Pick the copier number (Enter=1)')).Trim()
-    $pn = 1; if (-not [int]::TryParse($pick, [ref]$pn) -or $pn -lt 1 -or $pn -gt $copiers.Count) { $pn = 1 }
-    $copier = $copiers[$pn - 1]
-}
 $userShown = $(if ($useCurrent) { [string]$result.AccessAccount } else { "$pc\$($result.UserName)" })
 
 Write-Host ''
@@ -1420,32 +1551,8 @@ if ($copier) {
     Write-Host (Get-FlgT '  抓到機器名稱：（未找到，請確認影印機已開機並開啟 SNMP）' '  Copier model: (not found; check the copier is on and SNMP is enabled)') -ForegroundColor DarkYellow
     Write-Host (Get-FlgT '  抓到機器 IP：  （未找到）' '  Copier IP:    (not found)') -ForegroundColor DarkYellow
 }
-$isFuji = ($copier -and ([string]$copier.Model -match '(?i)FUJI\s*XEROX|FUJIFILM|Apeos|DocuCentre'))
-$isRicoh = ($copier -and -not $isFuji -and ([string]$copier.Model -match '(?i)RICOH'))
-$isSharp = ($copier -and -not $isFuji -and -not $isRicoh -and ([string]$copier.Model -match '(?i)SHARP|\bMX-[A-Z0-9]'))
-if (-not $useCurrent -and -not ($isFuji -or $isRicoh -or $isSharp)) {
-    # 沒偵測到支援的廠牌：讓使用者手動選廠牌 + IP（自動偵測到 RICOH／FUJI／SHARP 時不會出現）
-    Write-Host ''
-    Write-Host (Get-FlgT '選擇影印機廠牌，自動登錄到通訊錄：' 'Pick the copier brand to add the address book entry:') -ForegroundColor White
-    Write-Host '  [1] RICOH'
-    Write-Host '  [2] SHARP'
-    Write-Host '  [3] FUJIFILM／富士全錄'
-    Write-Host ('  [Enter] ' + (Get-FlgT '略過' 'Skip'))
-    $bp = (Read-Host (Get-FlgT '請輸入編號' 'Enter number')).Trim()
-    if ($bp -in '1', '2', '3') {
-        $defIp = $(if ($copier) { [string]$copier.Ip } else { '' })
-        $mip = (Read-Host ((Get-FlgT '影印機 IP（Enter = {0}）' 'Copier IP (Enter = {0})') -f $defIp)).Trim()
-        if (-not $mip) { $mip = $defIp }
-        if ($mip) {
-            $brandName = @{ '1' = 'RICOH'; '2' = 'SHARP'; '3' = 'FUJIFILM' }[$bp]
-            $copier = [pscustomobject]@{ Ip = $mip; Model = ($brandName + (Get-FlgT '（手動選擇）' ' (manual)')) }
-            $isRicoh = ($bp -eq '1'); $isSharp = ($bp -eq '2'); $isFuji = ($bp -eq '3')
-            Write-FlgSmbLog ("manual brand=$brandName ip=$mip")
-        }
-    }
-}
 if ($isFuji -or $isRicoh -or $isSharp) {
-    if (($isRicoh -or $isSharp) -and -not $useCurrent) { $userShown = [string]$result.UserName }
+    if ((($isRicoh -or $isSharp -or $isFujiNew) -and -not $useCurrent)) { $userShown = [string]$result.UserName }
     Write-Host ''
     Write-Host (Get-FlgT '登錄資訊' 'Login info') -ForegroundColor White
     Write-Host ((Get-FlgT '  主機名稱  {0}（設定的電腦主機名稱）' '  Host name  {0} (this PC host name)') -f $pc) -ForegroundColor Green
@@ -1463,10 +1570,11 @@ if ($isFuji -or $isRicoh -or $isSharp) {
 try {
 if ($isFuji -and -not $useCurrent) {
     Write-Host ''
-    $abName = (Read-Host ((Get-FlgT '通訊錄名稱（Enter = {0}）' 'Address book name (Enter = {0})') -f $pc)).Trim()
-    if (-not $abName) { $abName = $pc }
+    $abDefault = $(if ($isFujiNew) { 'scan' } else { $pc })
+    $abName = (Read-Host ((Get-FlgT '通訊錄名稱（Enter = {0}）' 'Address book name (Enter = {0})') -f $abDefault)).Trim()
+    if (-not $abName) { $abName = $abDefault }
     if ($true) {
-        $abUser = "$pc\$($result.UserName)"
+        $abUser = $(if ($isFujiNew) { [string]$result.UserName } else { "$pc\$($result.UserName)" })
         Write-Info ((Get-FlgT '登錄到 {0} 通訊錄…' 'Adding to {0} address book…') -f $copier.Ip)
         $ab = Add-FlgFujiSmbContact -CopierIp $copier.Ip -DisplayName $abName -Server $pc -Share $result.ShareName -User $abUser -Pass $result.Password
         if (-not $ab.Ok -and ($ab.Code -eq 401 -or $ab.Code -eq 403 -or $ab.Message -match '(?i)auth|permission|denied')) {
@@ -1555,7 +1663,11 @@ Write-Host ''
 Write-Host '各品牌提示：' -ForegroundColor Cyan
 Write-Host '  Ricoh：掃描到資料夾 → SMB／FTP 選 SMB；路徑 \\IP\scan 或 /scan；填網域可留空或填電腦名。'
 Write-Host '  Sharp：位址目錄 → 增加 → 網路資料夾；路徑 \\電腦名稱\scan；用戶名稱 scanner（本工具可自動登錄）。'
-Write-Host '  FUJIFILM／全錄：SMB 傳輸；共用名稱 scan；使用者 PC名\scan。'
+if ($isFujiNew) {
+    Write-Host '  FUJIFILM／全錄（新版本）：SMB 傳輸；共用名稱 scan；使用者 scanner。'
+} else {
+    Write-Host '  FUJIFILM／全錄：SMB 傳輸；共用名稱 scan；使用者 PC名\scan。'
+}
 Write-Host '  Canon：檔案傳送 → Windows (SMB)；主機名稱填 IP；資料夾路徑 \scan。'
 Write-Host '  美樂達／KM：SMB；Host=IP；File Path=\scan；User=PC名\scan。'
 Write-Host '  若連不上：確認影印機與電腦同一網段、網路設為私人、防火牆已放行。'
